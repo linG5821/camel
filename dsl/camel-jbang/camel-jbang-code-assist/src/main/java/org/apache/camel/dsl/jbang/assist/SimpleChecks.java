@@ -16,7 +16,11 @@
  */
 package org.apache.camel.dsl.jbang.assist;
 
+import java.io.StringReader;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -28,6 +32,15 @@ import org.apache.camel.dsl.jbang.run.common.VersionHelper;
 import org.apache.camel.spi.SimpleLanguageFunctionFactory;
 import org.apache.camel.tooling.model.EipModel;
 import org.apache.camel.util.StringHelper;
+import org.yaml.snakeyaml.DumperOptions;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.nodes.MappingNode;
+import org.yaml.snakeyaml.nodes.Node;
+import org.yaml.snakeyaml.nodes.NodeTuple;
+import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.SequenceNode;
 
 import static org.apache.camel.dsl.jbang.assist.YamlLines.countLeadingSpaces;
 import static org.apache.camel.dsl.jbang.assist.YamlLines.extractEipFromLine;
@@ -102,37 +115,172 @@ public final class SimpleChecks {
                 simpleText = YamlLines.blockScalar(lines, textLine, simpleText);
                 lineNum = textLine + 1;
             }
-            if (simpleText == null || simpleText.isEmpty()) {
+            if (simpleText == null || simpleText.isEmpty() || isQuoteOpen(lines[textLine])) {
                 continue;
             }
-            // a filter of JsonPath or SpEL inside a function: said with the jsonpath step to write, in place of the
-            // parser's error when it has one
-            String filter = filterInFunction(simpleText);
-            if (filter != null) {
-                errors.add("Line " + lineNum + ": " + filter);
-                continue;
-            }
-            // Skip what the catalog cannot validate because a placeholder is unresolved
-            if (hasPlaceholderAsLogicalOperand(simpleText)) {
-                continue;
-            }
-
-            // Determine predicate vs expression context
             boolean predicate = !isLogMessage && isPredicate(catalog, lines, i, lineIndent);
-            checkText(errors, catalog, simpleText, lineNum, predicate, isLogMessage,
-                    hasAncestorEip(lines, i, lineIndent, "aggregate"));
-            // resolveResource: true loads the resource the result names, so there a resource: value is right
-            if (!predicate && !isLogMessage
-                    && !"true".equals(findSiblingValue(lines, textLine, countLeadingSpaces(lines[textLine]),
-                            "resolveResource"))) {
-                String resource = resourceAsAValue(simpleText);
-                if (resource != null) {
-                    errors.add("Line " + lineNum + ": " + resource);
-                }
-            }
+            boolean resolveResource = "true".equals(
+                    findSiblingValue(lines, textLine, countLeadingSpaces(lines[textLine]), "resolveResource"));
+            checkValue(errors, catalog, simpleText, lineNum, predicate, isLogMessage,
+                    hasAncestorEip(lines, i, lineIndent, "aggregate"), resolveResource);
+        }
+        int found = errors.size();
+        validateOneLineForms(errors, content, lines, catalog);
+        if (found > 0 && errors.size() > found) {
+            errors.sort(Comparator.comparingInt(SimpleChecks::lineOf));
         }
         // ${property.x}: the hint of the parser, with where the route keeps x
         return HeaderPropertyMixups.withWhereKept(errors, content);
+    }
+
+    /** Whether the value of the key on the line is in quotes that are closed on a later line. */
+    private static boolean isQuoteOpen(String line) {
+        String value = line.substring(line.indexOf(':') + 1).trim();
+        return (value.startsWith("\"") || value.startsWith("'")) && YamlLines.closingQuote(value) < 0;
+    }
+
+    private static void checkValue(
+            List<String> errors, CamelCatalog catalog, String text, int lineNum, boolean predicate, boolean logMessage,
+            boolean inAggregate, boolean resolveResource) {
+        // a filter of JsonPath or SpEL inside a function: said with the jsonpath step to write, in place of the
+        // parser's error when it has one
+        String filter = filterInFunction(text);
+        if (filter != null) {
+            errors.add("Line " + lineNum + ": " + filter);
+            return;
+        }
+        // Skip what the catalog cannot validate because a placeholder is unresolved
+        if (hasPlaceholderAsLogicalOperand(text)) {
+            return;
+        }
+        checkText(errors, catalog, text, lineNum, predicate, logMessage, inAggregate);
+        // resolveResource: true loads the resource the result names, so there a resource: value is right
+        if (!predicate && !logMessage && !resolveResource) {
+            String resource = resourceAsAValue(text);
+            if (resource != null) {
+                errors.add("Line " + lineNum + ": " + resource);
+            }
+        }
+    }
+
+    /** The line number of an error, which starts with Line 5: */
+    private static int lineOf(String error) {
+        return Integer.parseInt(error.substring("Line ".length(), error.indexOf(':')));
+    }
+
+    /** A key of the YAML and its value, with the one it is nested in. */
+    private record Entry(Entry parent, String key, Node value) {
+
+        private boolean isIn(String name) {
+            return name.equals(key) || parent != null && parent.isIn(name);
+        }
+    }
+
+    /**
+     * The simple expressions that do not have a line of their own (CAMEL-29213): the short form of the log step, as in
+     * <tt>- log: "${body}"</tt>, the maps written on one line, as in <tt>- log: {message: "${body}"}</tt> and
+     * <tt>- filter: {simple: "${body} == 'x'"}</tt>, and a text in quotes that goes on over more lines.
+     */
+    private static void validateOneLineForms(List<String> errors, String content, String[] lines, CamelCatalog catalog) {
+        List<Node> roots = new ArrayList<>();
+        try {
+            for (Node n : new Yaml(new SafeConstructor(new LoaderOptions())).composeAll(new StringReader(content))) {
+                roots.add(n);
+            }
+        } catch (RuntimeException e) {
+            // not YAML: the schema check says so
+            return;
+        }
+        Set<Node> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Node root : roots) {
+            validateOneLineForms(errors, root, null, lines, catalog, seen);
+        }
+    }
+
+    private static void validateOneLineForms(
+            List<String> errors, Node node, Entry parent, String[] lines, CamelCatalog catalog, Set<Node> seen) {
+        if (!seen.add(node)) {
+            // an anchor that is used more than once
+            return;
+        }
+        if (node instanceof SequenceNode sequence) {
+            for (Node item : sequence.getValue()) {
+                if (item instanceof MappingNode step && "steps".equals(parent != null ? parent.key() : null)) {
+                    for (NodeTuple t : step.getValue()) {
+                        if (isKey(t, "log") && t.getValueNode() instanceof ScalarNode text) {
+                            checkValue(errors, catalog, text.getValue(), lineOf(t), false, true, parent.isIn("aggregate"),
+                                    false);
+                        }
+                    }
+                }
+                validateOneLineForms(errors, item, parent, lines, catalog, seen);
+            }
+        } else if (node instanceof MappingNode map) {
+            for (NodeTuple t : map.getValue()) {
+                if (!(t.getKeyNode() instanceof ScalarNode key)) {
+                    continue;
+                }
+                Node value = t.getValueNode();
+                boolean ownLine = lines[lineOf(t) - 1].trim().replaceFirst("^(?:-\\s+)+", "").startsWith(key.getValue() + ":");
+                boolean message = isKey(t, "message") && parent != null && "log".equals(parent.key());
+                if (parent != null && (message || isKey(t, "simple"))) {
+                    Node text = value instanceof MappingNode ? valueOf(value, "expression") : value;
+                    if (text instanceof ScalarNode scalar && (!ownLine || isQuotedOverLines(scalar))) {
+                        checkValue(errors, catalog, scalar.getValue(), lineOf(t), !message && isPredicate(catalog, parent),
+                                message, parent.isIn("aggregate"), isTrue(value, "resolveResource"));
+                    }
+                }
+                validateOneLineForms(errors, value, new Entry(parent, key.getValue(), value), lines, catalog, seen);
+            }
+        }
+    }
+
+    private static boolean isQuotedOverLines(ScalarNode text) {
+        return (text.getScalarStyle() == DumperOptions.ScalarStyle.DOUBLE_QUOTED
+                || text.getScalarStyle() == DumperOptions.ScalarStyle.SINGLE_QUOTED)
+                && text.getEndMark().getLine() > text.getStartMark().getLine();
+    }
+
+    private static boolean isKey(NodeTuple t, String name) {
+        return t.getKeyNode() instanceof ScalarNode key && name.equals(key.getValue());
+    }
+
+    private static int lineOf(NodeTuple t) {
+        return t.getKeyNode().getStartMark().getLine() + 1;
+    }
+
+    private static Node valueOf(Node node, String name) {
+        if (node instanceof MappingNode map) {
+            for (NodeTuple t : map.getValue()) {
+                if (isKey(t, name)) {
+                    return t.getValueNode();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isTrue(Node node, String name) {
+        return valueOf(node, name) instanceof ScalarNode scalar && "true".equals(scalar.getValue());
+    }
+
+    /**
+     * As {@link #isPredicate(CamelCatalog, String[], int, int)}, for the key that the simple expression is nested in.
+     */
+    private static boolean isPredicate(CamelCatalog catalog, Entry entry) {
+        Entry parent = "expression".equals(entry.key()) && entry.parent() != null ? entry.parent() : entry;
+        String name = StringHelper.dashToCamelCase(parent.key());
+        if ("loop".equals(name)) {
+            return isTrue(parent.value(), "doWhile");
+        }
+        EipModel eip = catalog.eipModel(name);
+        if (eip != null) {
+            return isPredicateOption(eip, "expression");
+        }
+        // not an EIP but an expression option of the EIP above it
+        EipModel owner = parent.parent() != null
+                ? catalog.eipModel(StringHelper.dashToCamelCase(parent.parent().key())) : null;
+        return owner != null && isPredicateOption(owner, name);
     }
 
     /** A function and a number added or taken away outside the function: ${variable.lines} + 1. */

@@ -1085,4 +1085,92 @@ class SourceValidatorSimpleTest {
             assertThat(SimpleChecks.filterInFunction(text)).as(text).isNull();
         }
     }
+
+    /** CAMEL-29213: only the forms with simple: or message: on a line of its own were checked. */
+    @Test
+    void theFormsOnOneLineAreChecked() {
+        for (String step : List.of("log: \"${header.a ?? 1}\"", "log: ${header.a ?? 1}", "log: {message: \"${header.a ?? 1}\"}",
+                "log: {loggingLevel: WARN, message: '${header.a ?? 1}'}", "setBody: {simple: \"${header.a ?? 1}\"}",
+                "setBody: {expression: {simple: \"${header.a ?? 1}\"}}",
+                "setBody: {expression: {simple: {expression: \"${header.a ?? 1}\"}}}")) {
+            List<String> msgs = SourceValidator.validateYamlSimple("""
+                    - from:
+                        uri: timer:tick
+                        steps:
+                          - %s
+                    """.formatted(step), catalog);
+            assertThat(msgs).as(step).hasSize(1);
+            assertThat(msgs.get(0)).startsWith("Line 4: Simple syntax error: ${header.a ?? 1}: a default value")
+                    .endsWith("${header.a ?: 1}");
+        }
+    }
+
+    @Test
+    void aPredicateOnOneLineIsCheckedAsOne() {
+        List<String> msgs = SourceValidator.validateYamlSimple(
+                """
+                        - from:
+                            uri: timer:tick
+                            steps:
+                              - log: |
+                                  Hi ${nope}
+                              - setBody:
+                                  simple: "${body"
+                              - filter: {simple: "${header.a} = 'x'", steps: [{log: "${body == 'x' ? 'a' : 'b'}"}]}
+                              - choice:
+                                  when:
+                                    - {simple: "${header.a} eq 'x'", steps: [{log: "${bodi}"}]}
+                              - loop: {simple: "${header.n} = 5", doWhile: true, steps: [{log: again}]}
+                              - aggregate: {correlationExpression: {simple: "${header.id}"}, completionPredicate: {simple: "${body} = 1"}}
+                        """,
+                catalog);
+        assertThat(msgs).hasSize(7);
+        assertThat(msgs).extracting(m -> m.substring(0, m.indexOf(':')))
+                .containsExactly("Line 4", "Line 7", "Line 8", "Line 11", "Line 11", "Line 12", "Line 13");
+        assertThat(msgs.get(2)).contains("Unknown operator =");
+        assertThat(msgs).anyMatch(m -> m.contains("Unknown operator eq"));
+        assertThat(msgs).anyMatch(m -> m.contains("bodi"));
+    }
+
+    @Test
+    void theFormsOnOneLineThatAreFine() {
+        List<String> msgs = SourceValidator.validateYamlSimple("""
+                - beans:
+                    - name: log
+                      type: com.foo.Log
+                      properties: {message: "${bodi}", log: "${bodi}"}
+                - from:
+                    uri: timer:tick
+                    steps:
+                      - log: "Is it done? ${body}: yes"
+                      - log: "${header.a ?: 1} {{greeting}}" # a comment
+                      - setBody: {simple: "${body}"}
+                      - setBody: {constant: "${bodi}"}
+                      - filter: {simple: "${header.a} == 'x'", steps: [{log: "${body}"}]}
+                      - loop: {simple: "${header.n}", steps: [{log: again}]}
+                """, catalog);
+        assertThat(msgs).isEmpty();
+    }
+
+    @Test
+    void aTextInQuotesOverMoreLinesIsReadAsOne() {
+        String route = """
+                - from:
+                    uri: timer:tick
+                    steps:
+                      - filter:
+                          expression:
+                            simple:
+                              expression: "${header.a}\\
+                                \\ %s null"
+                          steps:
+                            - log:
+                                message: 'Hi
+                                  ${body}'
+                """;
+        assertThat(SourceValidator.validateYamlSimple(route.formatted("=="), catalog)).isEmpty();
+        List<String> msgs = SourceValidator.validateYamlSimple(route.formatted("="), catalog);
+        assertThat(msgs).hasSize(1);
+        assertThat(msgs.get(0)).startsWith("Line 6: ").contains("Unknown operator =");
+    }
 }
